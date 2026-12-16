@@ -87,6 +87,13 @@ if cfg.AutoClaimQuests == nil then cfg.AutoClaimQuests = false end
 if cfg.AutoClaimGroupReward == nil then cfg.AutoClaimGroupReward = false end
 if cfg.Criticals == nil then cfg.Criticals = false end
 if cfg.BunnyHop == nil then cfg.BunnyHop = false end
+if cfg.Fly == nil then cfg.Fly = false end
+if cfg.FlySpeed == nil then cfg.FlySpeed = 60 end
+if cfg.KillAuraType == nil then cfg.KillAuraType = "Normal" end
+if cfg.OrbitRadius == nil then cfg.OrbitRadius = 5 end
+if cfg.WallCheck == nil then cfg.WallCheck = false end
+if cfg.HitSound == nil then cfg.HitSound = false end
+if cfg.HitSoundId == nil then cfg.HitSoundId = "rbxassetid://9119561046" end
 
 for _, name in ipairs({"__ksConn", "__ksInputConn", "__ksJumpConn", "__ksNoclipConn", "__ksRenderConn", "__ksLoopConn", "__ksEspConn", "__ksChestEspConn"}) do
 	if getgenv()[name] then
@@ -146,6 +153,24 @@ local function inSafeZone(x, y, z)
 	local sz = config.SafeZone
 	if not sz then return false end
 	return y > sz.minY and (x - sz.x) ^ 2 + (z - sz.z) ^ 2 <= sz.radius * sz.radius
+end
+
+local function isWallBetween(fromPos, toPos)
+	if not cfg.WallCheck then return false end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local char = lplr.Character
+	params.FilterDescendantsInstances = char and { char } or {}
+	local dir = toPos - fromPos
+	if dir.Magnitude < 0.01 then return false end
+	local result = workspace:Raycast(fromPos, dir, params)
+	if not result then return false end
+	local model = result.Instance:FindFirstAncestorOfClass("Model")
+	if model then
+		local hum = model:FindFirstChildOfClass("Humanoid")
+		if hum then return false end
+	end
+	return true
 end
 
 local function isFriendUid(uid)
@@ -213,6 +238,15 @@ local function attackTarget(target, overridePos)
 	local walkDistO = state.walkDistO or 0
 	local moved = walkDist - walkDistO
 	local walkSpeed = (config.Physics and config.Physics.walkSpeed) or 0.1
+
+	if cfg.Criticals then
+		local char = lplr.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum and hum.FloorMaterial ~= Enum.Material.Air then
+			hum.Jump = true
+			if movement.state then movement.state.wantJump = true end
+		end
+	end
 
 	local flags = 0
 	if fallDistance > 0 and not onGround then flags = flags + 1 end
@@ -285,9 +319,27 @@ local function aimAtTarget(target)
 	state.pitch = (state.pitch or 0) + (wantPitch - (state.pitch or 0)) * alpha
 end
 
-
 local lastAttackAt = 0
 local lastTriggerAt = 0
+
+local function playHitSound()
+	if not cfg.HitSound then return end
+	local id = tostring(cfg.HitSoundId or "")
+	if id == "" then return end
+	if not string.find(id, "rbxassetid://") then
+		id = "rbxassetid://" .. id
+	end
+	local s = Instance.new("Sound")
+	s.SoundId = id
+	s.Volume = 2
+	local parent = game:GetService("SoundService")
+	local ok = pcall(function() s.Parent = parent end)
+	if not ok or not s.Parent then
+		pcall(function() s.Parent = workspace end)
+	end
+	pcall(function() s:Play() end)
+	game:GetService("Debris"):AddItem(s, 2)
+end
 
 getgenv().__ksConn = rs.Heartbeat:Connect(function()
 	local state = movement.state
@@ -307,36 +359,73 @@ getgenv().__ksConn = rs.Heartbeat:Connect(function()
 			local triggerTarget = getAimTarget(state, math.min(tonumber(cfg.Range) or 6, 10), tonumber(cfg.TriggerFOV) or 15, cfg.TriggerTeamCheck)
 			if triggerTarget and attackTarget(triggerTarget, nil) then
 				lastTriggerAt = now
+				playHitSound()
 				if type(interaction.doSwing) == "function" then pcall(function() interaction.doSwing() end) end
 			end
 		end
 	end
-
-
 
 	if not cfg.KillAura then return end
 	local cd = tonumber(cfg.AttackCooldown) or 0.5
 	if (now - lastAttackAt) < cd then return end
 
 	local range = math.min(tonumber(cfg.Range) or 6, 10)
-	local targets = getTargets(state, range, cfg.TeamCheck)
+	local targets
+	if cfg.KillAuraType == "Teleport" or cfg.KillAuraType == "Underground" then
+		targets = {}
+		for _, target in ipairs(animator.targets()) do
+			if target and not target.dead and target.uid ~= lplr.UserId then
+				if not (cfg.FriendCheck and isFriendUid(target.uid)) and not (cfg.TeamCheck and isTeammateUid(target.uid)) then
+					if not inSafeZone(target.x or 0, target.y or 0, target.z or 0) then
+						local dx = (target.x or 0) - state.x
+						local dy = (target.y or 0) - state.y
+						local dz = (target.z or 0) - state.z
+						local dist = math.sqrt(dx*dx + dy*dy + dz*dz)
+						local hp = math.huge
+						local p = players:GetPlayerByUserId(target.uid)
+						if p and p.Character then
+							local h = p.Character:FindFirstChildOfClass("Humanoid")
+							if h then hp = h.Health end
+						end
+						targets[#targets+1] = { target = target, dist = dist, hp = hp }
+					end
+				end
+			end
+		end
+		table.sort(targets, function(a,b)
+			if a.hp == b.hp then return a.dist < b.dist end
+			return a.hp < b.hp
+		end)
+	else
+		targets = getTargets(state, range, cfg.TeamCheck)
+	end
 	if #targets == 0 then return end
 
 	local maxTargets = math.max(1, math.floor(tonumber(cfg.MaxTargets) or 5))
 	local hit = 0
 	for _, entry in ipairs(targets) do
 		if hit >= maxTargets then break end
-		if attackTarget(entry.target, nil) then
+		local blocked = false
+		if cfg.WallCheck then
+			local s = movement.state
+			if s then
+				blocked = isWallBetween(Vector3.new(s.x, s.y + (s.eyeHeight or 1.62), s.z), Vector3.new(entry.target.x or 0, (entry.target.y or 0) + 0.9, entry.target.z or 0))
+			end
+		end
+		if not blocked and attackTarget(entry.target, nil) then
 			hit = hit + 1
 		end
 	end
 	if hit > 0 then
 		lastAttackAt = now
+		playHitSound()
 		if type(interaction.doSwing) == "function" then pcall(function() interaction.doSwing() end) end
 	end
 end)
 
 local spinAngle = 0
+local orbitAngle = 0
+local orbitTargetUid = nil
 local oldLighting = {Brightness = lighting.Brightness, ClockTime = lighting.ClockTime, FogEnd = lighting.FogEnd, GlobalShadows = lighting.GlobalShadows, Ambient = lighting.Ambient, OutdoorAmbient = lighting.OutdoorAmbient, ColorShift_Top = lighting.ColorShift_Top}
 local oldFov = workspace.CurrentCamera and workspace.CurrentCamera.FieldOfView
 local skyObj = nil
@@ -406,7 +495,60 @@ local function applyJump()
 	end
 end
 
+local flyBV = nil
+local flyBG = nil
+
+local function stopFly()
+	if flyBV then pcall(function() flyBV:Destroy() end) flyBV = nil end
+	if flyBG then pcall(function() flyBG:Destroy() end) flyBG = nil end
+end
+
 getgenv().__ksRenderConn = rs.RenderStepped:Connect(function(dt)
+	if cfg.Fly then
+		local char = lplr.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local cam = workspace.CurrentCamera
+		if hrp and hum and cam then
+			if not flyBV or not flyBV.Parent then
+				flyBV = Instance.new("BodyVelocity")
+				flyBV.MaxForce = Vector3.new(1e9, 1e9, 1e9)
+				flyBV.Velocity = Vector3.zero
+				flyBV.Parent = hrp
+			end
+			if not flyBG or not flyBG.Parent then
+				flyBG = Instance.new("BodyGyro")
+				flyBG.MaxTorque = Vector3.new(1e9, 1e9, 1e9)
+				flyBG.P = 9e4
+				flyBG.Parent = hrp
+			end
+			local dir = Vector3.zero
+			local cf = cam.CFrame
+			local function keyDown(key)
+				local ok, down = pcall(function()
+					return UserInputService:IsKeyDown(key)
+				end)
+				return ok and down == true
+			end
+			if keyDown(Enum.KeyCode.W) then dir = dir + cf.LookVector end
+			if keyDown(Enum.KeyCode.S) then dir = dir - cf.LookVector end
+			if keyDown(Enum.KeyCode.A) then dir = dir - cf.RightVector end
+			if keyDown(Enum.KeyCode.D) then dir = dir + cf.RightVector end
+			if keyDown(Enum.KeyCode.Space) then dir = dir + Vector3.new(0,1,0) end
+			if keyDown(Enum.KeyCode.LeftControl) then dir = dir - Vector3.new(0,1,0) end
+			local speed = tonumber(cfg.FlySpeed) or 60
+			flyBV.Velocity = dir.Magnitude > 0 and dir.Unit * speed or Vector3.zero
+			flyBG.CFrame = cf
+			hum.PlatformStand = true
+		end
+	else
+		if flyBV or flyBG then
+			stopFly()
+			local char = lplr.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if hum then hum.PlatformStand = false end
+		end
+	end
 	if cfg.Spinbot then
 		local char = lplr.Character
 		local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -441,11 +583,89 @@ getgenv().__ksRenderConn = rs.RenderStepped:Connect(function(dt)
 	if cfg.BunnyHop then
 		local char = lplr.Character
 		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local moving = false
 		if hum then
+			moving = hum.MoveDirection.Magnitude > 0.1
+		end
+		if moving and hum then
 			hum.Jump = true
 		end
-		if movement.state and movement.state.onGround then
+		if moving and movement.state and movement.state.onGround then
 			movement.state.wantJump = true
+		end
+	end
+
+		if cfg.KillAura and cfg.KillAuraType ~= "Normal" then
+		local state = movement.state
+		local char = lplr.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if state and hrp and hum and hum.Health > 0 and not movement.dead then
+			local mode = cfg.KillAuraType
+			local targets = {}
+			if mode == "Teleport" or mode == "Underground" then
+				for _, target in ipairs(animator.targets()) do
+					if target and not target.dead and target.uid ~= lplr.UserId then
+						if not (cfg.FriendCheck and isFriendUid(target.uid)) and not (cfg.TeamCheck and isTeammateUid(target.uid)) then
+							local dx = (target.x or 0) - state.x
+							local dy = (target.y or 0) - state.y
+							local dz = (target.z or 0) - state.z
+							local dist = math.sqrt(dx*dx + dy*dy + dz*dz)
+							if not inSafeZone(target.x or 0, target.y or 0, target.z or 0) then
+								local hp = math.huge
+								local p = players:GetPlayerByUserId(target.uid)
+								if p and p.Character then
+									local h = p.Character:FindFirstChildOfClass("Humanoid")
+									if h then hp = h.Health end
+								end
+								targets[#targets+1] = { target = target, dist = dist, hp = hp }
+							end
+						end
+					end
+				end
+				table.sort(targets, function(a,b)
+					if a.hp == b.hp then return a.dist < b.dist end
+					return a.hp < b.hp
+				end)
+			else
+				targets = getTargets(state, math.min(tonumber(cfg.Range) or 6, 10), cfg.TeamCheck)
+			end
+
+			local t = targets[1] and targets[1].target
+			if t and not t.dead then
+				local moving = hum.MoveDirection.Magnitude > 0.1
+				if not (mode ~= "Orbit" and moving) then
+					local targetPos
+					local lookAt = Vector3.new(t.x or 0, (t.y or 0) + 0.9, t.z or 0)
+					if mode == "Orbit" then
+						orbitAngle = orbitAngle + dt * 6
+						local radius = math.clamp(tonumber(cfg.OrbitRadius) or 5, 2, 5)
+						local ox = (t.x or 0) + math.cos(orbitAngle) * radius
+						local oz = (t.z or 0) + math.sin(orbitAngle) * radius
+						targetPos = Vector3.new(ox, (t.y or 0), oz)
+					elseif mode == "Teleport" then
+						targetPos = Vector3.new(t.x or 0, (t.y or 0) + 3, t.z or 0)
+					else
+						targetPos = Vector3.new(t.x or 0, (t.y or 0) - 4, t.z or 0)
+					end
+
+					local ok = pcall(function()
+						hrp.CFrame = CFrame.new(targetPos, lookAt)
+						hrp.AssemblyLinearVelocity = Vector3.zero
+					end)
+					if ok then
+						state.x = targetPos.X
+						state.y = targetPos.Y
+						state.z = targetPos.Z
+						local dx = lookAt.X - targetPos.X
+						local dz = lookAt.Z - targetPos.Z
+						state.yaw = math.atan2(-dx, -dz)
+						local flat = math.sqrt(dx*dx + dz*dz)
+						state.pitch = flat > 0 and math.atan2(lookAt.Y - (state.y + (state.eyeHeight or 1.62)), flat) or 0
+						state.fallDistance = 0
+					end
+				end
+			end
 		end
 	end
 end)
@@ -997,10 +1217,6 @@ local function unlockAllCosmetics()
 	pcall(function() lplr:SetAttribute("Exclusives", owned) end)
 end
 
-
-
-
-
 local cosmeticDefs = {
 	helmet = {
 		{id="gladiator",name="Gladiator Helmet"},{id="warden",name="Warden Helmet"},{id="sentinel",name="Sentinel Helmet"},{id="voidguard",name="Voidguard Helmet"},{id="dragonhead",name="Ender Dragon Head"},{id="glacite",name="Glacite Golem Head"},{id="blaze",name="Blaze Head"},{id="snowman",name="Snowman Head"},{id="villager",name="Villager Head"},{id="pig",name="Pig Head"},{id="zombie",name="Zombie Head"},{id="skeleton",name="Skeleton Skull"},{id="enderman",name="Enderman Head"},{id="spider",name="Spider Head"},{id="molten",name="Molten Core"},{id="watcher",name="The Watcher"},{id="lantern",name="Jack o' Flame"},{id="glitch",name="Glitch Monitor"},{id="galaxy",name="Galaxy Cube"},{id="stormhead",name="Thundercloud"},{id="strawhat",name="Straw Hat"},{id="icecrown",name="Ice Crown"},{id="grinchhead",name="Grinch Head"},{id="antlers",name="Reindeer Antlers"},{id="santahat",name="Christmas Hat"}
@@ -1099,6 +1315,9 @@ local KillAuraSettings = CombatMain:AddDependencyBox()
 KillAuraSettings:AddToggle("TeamCheck", { Text = "Team Check", Default = cfg.TeamCheck, Callback = function(Value) cfg.TeamCheck = Value end })
 KillAuraSettings:AddToggle("FriendCheck", { Text = "Friend Check", Default = cfg.FriendCheck, Callback = function(Value) cfg.FriendCheck = Value end })
 KillAuraSettings:AddToggle("Criticals", { Text = "Criticals", Default = cfg.Criticals, Callback = function(Value) cfg.Criticals = Value end })
+KillAuraSettings:AddDropdown("KillAuraType", { Text = "Type", Values = {"Normal","Orbit","Teleport","Underground"}, Default = cfg.KillAuraType, Callback = function(Value) cfg.KillAuraType = Value end })
+KillAuraSettings:AddSlider("OrbitRadius", { Text = "Orbit Radius", Default = cfg.OrbitRadius, Min = 2, Max = 5, Rounding = 1, Callback = function(Value) cfg.OrbitRadius = Value end })
+KillAuraSettings:AddToggle("WallCheck", { Text = "Wall Check", Default = cfg.WallCheck, Callback = function(Value) cfg.WallCheck = Value end })
 KillAuraSettings:AddSlider("Range", { Text = "Range", Default = cfg.Range, Min = 1, Max = 10, Rounding = 1, Callback = function(Value) cfg.Range = Value end })
 KillAuraSettings:AddSlider("AttackFOV", { Text = "Attack FOV", Default = cfg.AttackFOV, Min = 1, Max = 360, Rounding = 0, Callback = function(Value) cfg.AttackFOV = Value end })
 KillAuraSettings:AddSlider("MaxTargets", { Text = "Max Targets", Default = cfg.MaxTargets, Min = 1, Max = 10, Rounding = 0, Callback = function(Value) cfg.MaxTargets = Value end })
@@ -1120,8 +1339,6 @@ TriggerSettings:AddToggle("TriggerTeamCheck", { Text = "Team Check", Default = c
 
 TriggerSettings:AddSlider("TriggerFOV", { Text = "Trigger FOV", Default = cfg.TriggerFOV, Min = 1, Max = 60, Rounding = 0, Callback = function(Value) cfg.TriggerFOV = Value end })
 TriggerSettings:SetupDependencies({ { Toggles.Triggerbot, true } })
-
-
 
 local VisualFake = Tabs.Visual:AddLeftGroupbox("Fake Stats", "user")
 VisualFake:AddToggle("FakeLevelEnabled", { Text = "Fake Level", Default = cfg.FakeLevelEnabled, Callback = function(Value) cfg.FakeLevelEnabled = Value if Value then saveRealStats() applyFakeLevel() else restoreRealStats() end end })
@@ -1164,11 +1381,26 @@ MoveBox:AddSlider("SpinSpeed", { Text = "Spin Speed", Default = cfg.SpinSpeed, M
 MoveBox:AddToggle("JumpEnabled", { Text = "Jump Boost", Default = cfg.JumpEnabled, Callback = function(Value) cfg.JumpEnabled = Value end })
 MoveBox:AddSlider("JumpPower", { Text = "Jump Power", Default = cfg.JumpPower, Min = 1, Max = 200, Rounding = 0, Callback = function(Value) cfg.JumpPower = Value end })
 MoveBox:AddToggle("BunnyHop", { Text = "Bunny Hop", Default = cfg.BunnyHop, Callback = function(Value) cfg.BunnyHop = Value end })
+MoveBox:AddToggle("Fly", { Text = "Fly", Default = cfg.Fly, Callback = function(Value) cfg.Fly = Value if not Value then stopFly() local char=lplr.Character local hum=char and char:FindFirstChildOfClass("Humanoid") if hum then hum.PlatformStand=false end end end })
+MoveBox:AddSlider("FlySpeed", { Text = "Fly Speed", Default = cfg.FlySpeed, Min = 10, Max = 300, Rounding = 0, Callback = function(Value) cfg.FlySpeed = Value end })
 
 local WorldBox = Tabs.World:AddLeftGroupbox("World", "globe")
 WorldBox:AddToggle("AmbienceEnabled", { Text = "Ambience", Default = cfg.AmbienceEnabled, Callback = function(Value) cfg.AmbienceEnabled = Value applyAmbience() end })
 WorldBox:AddLabel("Ambience Color"):AddColorPicker("AmbienceColor", { Default = cfg.AmbienceColor, Title = "Ambience Color", Callback = function(Value) cfg.AmbienceColor = Value if cfg.AmbienceEnabled then applyAmbience() end end })
 WorldBox:AddToggle("SkyEnabled", { Text = "Custom Sky", Default = cfg.SkyEnabled, Callback = function(Value) cfg.SkyEnabled = Value applySky() end })
+WorldBox:AddDropdown("SkyPreset", { Text = "Sky Preset", Values = {"None","Pink","Space","Sunset","Night","Ocean"}, Default = "None", Callback = function(Value)
+	local ids = {
+		None = "",
+		Pink = "rbxassetid://271042516",
+		Space = "rbxassetid://159454299",
+		Sunset = "rbxassetid://600830446",
+		Night = "rbxassetid://48020371",
+		Ocean = "rbxassetid://1012890",
+	}
+	cfg.SkyboxId = ids[Value] or ""
+	if Options.SkyboxId then Options.SkyboxId:SetValue(cfg.SkyboxId) end
+	if cfg.SkyEnabled then applySky() end
+end })
 WorldBox:AddInput("SkyboxId", { Text = "Skybox Asset ID", Default = tostring(cfg.SkyboxId), Numeric = false, Finished = true, Placeholder = "rbxassetid://...", Callback = function(Value) cfg.SkyboxId = Value if cfg.SkyEnabled then applySky() end end })
 WorldBox:AddToggle("FogEnabled", { Text = "Fog", Default = cfg.FogEnabled, Callback = function(Value) cfg.FogEnabled = Value if not Value then lighting.FogEnd = oldLighting.FogEnd end end })
 WorldBox:AddSlider("FogEnd", { Text = "Fog End", Default = cfg.FogEnd, Min = 50, Max = 100000, Rounding = 0, Callback = function(Value) cfg.FogEnd = Value end })
@@ -1181,6 +1413,8 @@ WorldBox:AddSlider("Brightness", { Text = "Brightness Value", Default = cfg.Brig
 local MiscAuto = Tabs.Misc:AddRightGroupbox("Auto", "gift")
 MiscAuto:AddToggle("AutoClaimQuests", { Text = "Auto Claim Quests", Default = cfg.AutoClaimQuests, Callback = function(Value) cfg.AutoClaimQuests = Value end })
 MiscAuto:AddToggle("AutoClaimGroupReward", { Text = "Auto Claim Group Reward", Default = cfg.AutoClaimGroupReward, Callback = function(Value) cfg.AutoClaimGroupReward = Value end })
+MiscAuto:AddToggle("HitSound", { Text = "Hit Sound", Default = cfg.HitSound, Callback = function(Value) cfg.HitSound = Value end })
+MiscAuto:AddInput("HitSoundId", { Text = "Hit Sound ID", Default = tostring(cfg.HitSoundId), Numeric = false, Finished = true, Placeholder = "rbxassetid://...", Callback = function(Value) cfg.HitSoundId = Value end })
 
 local MiscBox = Tabs.Misc:AddLeftGroupbox("Cosmetics", "shirt")
 MiscBox:AddDropdown("HelmetSelect", { Text = "Hat / Skin", Values = namesFor("helmet"), Default = idToName("helmet", lplr:GetAttribute("CosHelmet")), Callback = function(Value) equipCosmetic("helmet", nameToId("helmet", Value)) end })
@@ -1188,6 +1422,175 @@ MiscBox:AddDropdown("CloakSelect", { Text = "Cape", Values = namesFor("cloak"), 
 MiscBox:AddDropdown("WingsSelect", { Text = "Wings", Values = namesFor("wings"), Default = idToName("wings", lplr:GetAttribute("CosWings")), Callback = function(Value) equipCosmetic("wings", nameToId("wings", Value)) end })
 MiscBox:AddButton({ Text = "Unequip All", Func = function() equipCosmetic("helmet", nil) equipCosmetic("cloak", nil) equipCosmetic("wings", nil) end })
 MiscBox:AddButton({ Text = "Unlock All Cosmetics", Func = function() unlockAllCosmetics() end })
+
+local CommunityGroup = Tabs.Settings:AddLeftGroupbox("Community Configs", "users")
+local communityConfigs = {
+	["[RAGE] Dragon"] = {
+		objects = {
+			{idx="UIBlur",type="Toggle",value=true},
+			{idx="FakeGoldEnabled",type="Toggle",value=false},
+			{idx="TriggerTeamCheck",type="Toggle",value=false},
+			{idx="Criticals",type="Toggle",value=true},
+			{idx="Triggerbot",type="Toggle",value=false},
+			{idx="ESPHealth",type="Toggle",value=false},
+			{idx="AutoClaimQuests",type="Toggle",value=false},
+			{idx="ESPTeamCheck",type="Toggle",value=false},
+			{idx="ESPChams",type="Toggle",value=false},
+			{idx="FogEnabled",type="Toggle",value=false},
+			{idx="AutoClaimGroupReward",type="Toggle",value=false},
+			{idx="FakeLevelEnabled",type="Toggle",value=false},
+			{idx="ESPEnabled",type="Toggle",value=false},
+			{idx="AmbienceEnabled",type="Toggle",value=true},
+			{idx="ESPShowTeam",type="Toggle",value=false},
+			{idx="AutoSprint",type="Toggle",value=true},
+			{idx="ESPTracer",type="Toggle",value=false},
+			{idx="FriendCheck",type="Toggle",value=true},
+			{idx="JumpEnabled",type="Toggle",value=false},
+			{idx="BunnyHop",type="Toggle",value=true},
+			{idx="Spinbot",type="Toggle",value=true},
+			{idx="SpeedEnabled",type="Toggle",value=true},
+			{idx="ESPName",type="Toggle",value=false},
+			{idx="Aimbot",type="Toggle",value=false},
+			{idx="ClockTimeEnabled",type="Toggle",value=true},
+			{idx="ESPSkeleton",type="Toggle",value=false},
+			{idx="KillAura",type="Toggle",value=true},
+			{idx="ESPDistance",type="Toggle",value=false},
+			{idx="TeamCheck",type="Toggle",value=true},
+			{idx="ESPBox",type="Toggle",value=false},
+			{idx="SkyEnabled",type="Toggle",value=true},
+			{idx="BrightnessEnabled",type="Toggle",value=false},
+			{idx="ESPChamsOutlineTransparency",type="Slider",value="0"},
+			{idx="ESPTracerOrigin",type="Dropdown",value="Bottom"},
+			{idx="MaxTargets",type="Slider",value="5"},
+			{idx="AttackCooldown",type="Slider",value="0.48"},
+			{idx="AimbotFOV",type="Slider",value="360"},
+			{idx="ESPChamsFillTransparency",type="Slider",value="0.5"},
+			{idx="CloakSelect",type="Dropdown",value="Inferno Cloak"},
+			{idx="FakeGold",type="Input",text="0"},
+			{idx="ForceStrength",type="Slider",value="1"},
+			{idx="ClockTime",type="Slider",value="24"},
+			{idx="TriggerFOV",type="Slider",value="15"},
+			{idx="FogEnd",type="Slider",value="1000"},
+			{idx="WingsSelect",type="Dropdown",value="Dragon Wings"},
+			{idx="AttackFOV",type="Slider",value="360"},
+			{idx="SkyboxId",type="Input",text=""},
+			{idx="ESPBoxStyle",type="Dropdown",value="Corner"},
+			{idx="SpeedMult",type="Slider",value="2.6"},
+			{idx="AimbotSmooth",type="Slider",value="5"},
+			{idx="HelmetSelect",type="Dropdown",value="None"},
+			{idx="Brightness",type="Slider",value="2"},
+			{idx="SpinSpeed",type="Slider",value="100"},
+			{idx="ESPMaxDistance",type="Slider",value="1000"},
+			{idx="JumpPower",type="Slider",value="50"},
+			{idx="Range",type="Slider",value="10"},
+			{idx="FakeLevel",type="Input",text="1"},
+		}
+	}
+}
+
+local function applyCommunityConfig(name)
+	local cfgData = communityConfigs[name]
+	if not cfgData or not cfgData.objects then return end
+	for _, obj in ipairs(cfgData.objects) do
+		if obj.type == "Toggle" then
+			local tgl = Toggles[obj.idx]
+			if tgl and tgl.SetValue then
+				tgl:SetValue(obj.value)
+			end
+		elseif obj.type == "Slider" then
+			local opt = Options[obj.idx]
+			if opt and opt.SetValue then
+				opt:SetValue(tonumber(obj.value) or obj.value)
+			end
+		elseif obj.type == "Dropdown" then
+			local opt = Options[obj.idx]
+			if opt and opt.SetValue then
+				opt:SetValue(obj.value)
+			end
+		elseif obj.type == "Input" then
+			local opt = Options[obj.idx]
+			if opt and opt.SetValue then
+				opt:SetValue(obj.text or obj.value or "")
+			end
+		end
+	end
+end
+
+communityConfigs["[LEGIT] Dragon"] = {
+	objects = {
+		{idx="ESPSkeleton",type="Toggle",value=false},
+		{idx="ESPDistance",type="Toggle",value=false},
+		{idx="WallCheck",type="Toggle",value=false},
+		{idx="AutoClaimGroupReward",type="Toggle",value=true},
+		{idx="HitSound",type="Toggle",value=false},
+		{idx="JumpEnabled",type="Toggle",value=false},
+		{idx="ESPName",type="Toggle",value=false},
+		{idx="TeamCheck",type="Toggle",value=true},
+		{idx="ESPBox",type="Toggle",value=false},
+		{idx="SkyEnabled",type="Toggle",value=false},
+		{idx="FakeGoldEnabled",type="Toggle",value=false},
+		{idx="Criticals",type="Toggle",value=false},
+		{idx="Triggerbot",type="Toggle",value=false},
+		{idx="AutoClaimQuests",type="Toggle",value=true},
+		{idx="FogEnabled",type="Toggle",value=false},
+		{idx="FakeLevelEnabled",type="Toggle",value=false},
+		{idx="Fly",type="Toggle",value=false},
+		{idx="ESPShowTeam",type="Toggle",value=false},
+		{idx="UIBlur",type="Toggle",value=true},
+		{idx="ESPTracer",type="Toggle",value=false},
+		{idx="FriendCheck",type="Toggle",value=true},
+		{idx="ESPChams",type="Toggle",value=false},
+		{idx="BunnyHop",type="Toggle",value=false},
+		{idx="Spinbot",type="Toggle",value=false},
+		{idx="TriggerTeamCheck",type="Toggle",value=false},
+		{idx="ESPTeamCheck",type="Toggle",value=false},
+		{idx="Aimbot",type="Toggle",value=false},
+		{idx="ClockTimeEnabled",type="Toggle",value=false},
+		{idx="ESPHealth",type="Toggle",value=false},
+		{idx="KillAura",type="Toggle",value=true},
+		{idx="AmbienceEnabled",type="Toggle",value=false},
+		{idx="ESPEnabled",type="Toggle",value=false},
+		{idx="AutoSprint",type="Toggle",value=true},
+		{idx="SpeedEnabled",type="Toggle",value=false},
+		{idx="BrightnessEnabled",type="Toggle",value=false},
+		{idx="ESPChamsOutlineTransparency",type="Slider",value="0"},
+		{idx="ESPTracerOrigin",type="Dropdown",value="Bottom"},
+		{idx="MaxTargets",type="Slider",value="2"},
+		{idx="AttackCooldown",type="Slider",value="0.48"},
+		{idx="FlySpeed",type="Slider",value="60"},
+		{idx="AimbotFOV",type="Slider",value="360"},
+		{idx="ESPChamsFillTransparency",type="Slider",value="0.5"},
+		{idx="CloakSelect",type="Dropdown",value="Inferno Cloak"},
+		{idx="FakeGold",type="Input",text="0"},
+		{idx="ForceStrength",type="Slider",value="1"},
+		{idx="ClockTime",type="Slider",value="24"},
+		{idx="TriggerFOV",type="Slider",value="15"},
+		{idx="SpinSpeed",type="Slider",value="100"},
+		{idx="ESPMaxDistance",type="Slider",value="1000"},
+		{idx="WingsSelect",type="Dropdown",value="Dragon Wings"},
+		{idx="KillAuraType",type="Dropdown",value="Normal"},
+		{idx="AttackFOV",type="Slider",value="95"},
+		{idx="SkyboxId",type="Input",text=""},
+		{idx="ESPBoxStyle",type="Dropdown",value="Corner"},
+		{idx="SpeedMult",type="Slider",value="2.6"},
+		{idx="AimbotSmooth",type="Slider",value="5"},
+		{idx="HelmetSelect",type="Dropdown",value="None"},
+		{idx="HitSoundId",type="Input",text="rbxassetid://9119561046"},
+		{idx="Brightness",type="Slider",value="2"},
+		{idx="FogEnd",type="Slider",value="1000"},
+		{idx="Range",type="Slider",value="4.7"},
+		{idx="JumpPower",type="Slider",value="50"},
+		{idx="SkyPreset",type="Dropdown",value="None"},
+		{idx="FakeLevel",type="Input",text="1"},
+		{idx="OrbitRadius",type="Slider",value="6"},
+	}
+}
+
+CommunityGroup:AddDropdown("CommunityConfig", { Text = "Config", Values = {"[RAGE] Dragon","[LEGIT] Dragon"}, Default = "[RAGE] Dragon", Callback = function() end })
+CommunityGroup:AddButton({ Text = "Load Config", Func = function()
+	local name = Options.CommunityConfig and Options.CommunityConfig.Value or "[RAGE] Dragon"
+	applyCommunityConfig(name)
+end })
 
 local MenuGroup = Tabs.Settings:AddLeftGroupbox("Menu", "settings")
 MenuGroup:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu keybind" })
@@ -1240,6 +1643,7 @@ Library:OnUnload(function()
 		getgenv().__ksLoopToken = nil
 	end
 	pcall(function() uiBlur:Destroy() end)
+	pcall(function() stopFly() end)
 	for _, conn in ipairs(esp.connections) do
 		pcall(function() conn:Disconnect() end)
 	end
